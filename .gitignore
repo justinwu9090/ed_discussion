@@ -1,0 +1,6 @@
+ed_api_token.txt
+.gitrepo/
+__pycache__/
+*.py[cod]
+data/
+threads/
