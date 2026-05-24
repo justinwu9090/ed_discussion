@@ -25,6 +25,28 @@ DEFAULT_GPU_COURSE_NAME = "GPU HW"
 KNOWN_COURSE_NAMES = {
     "98643": "GPU HW and SW",
 }
+CACHE_SIGNATURE_FIELDS = (
+    "accepted_id",
+    "approved_status",
+    "category",
+    "content",
+    "document",
+    "is_answered",
+    "is_archived",
+    "is_endorsed",
+    "is_locked",
+    "is_pinned",
+    "is_private",
+    "is_staff_answered",
+    "is_student_answered",
+    "reply_count",
+    "subcategory",
+    "subsubcategory",
+    "title",
+    "type",
+    "unresolved_count",
+    "vote_count",
+)
 
 
 class EdApiError(RuntimeError):
@@ -186,32 +208,111 @@ def fetch_thread_detail(token: str, thread_id: Any) -> dict[str, Any]:
     return payload
 
 
+def thread_id(item: dict[str, Any]) -> Any:
+    return item.get("id") or item.get("thread_id")
+
+
+def cache_signature_fields(include_updated_at: bool = False) -> tuple[str, ...]:
+    if include_updated_at:
+        return CACHE_SIGNATURE_FIELDS + ("updated_at",)
+    return CACHE_SIGNATURE_FIELDS
+
+
+def thread_cache_signature(
+    item: dict[str, Any],
+    include_updated_at: bool = False,
+) -> dict[str, Any]:
+    fields = cache_signature_fields(include_updated_at)
+    return {field: item.get(field) for field in fields}
+
+
+def cached_thread_details(output_dir: Path, course: Any) -> dict[str, dict[str, Any]]:
+    try:
+        archive_path = latest_archive_path(output_dir, course)
+        payload = json.loads(archive_path.read_text(encoding="utf-8"))
+    except (EdApiError, json.JSONDecodeError):
+        return {}
+
+    cached: dict[str, dict[str, Any]] = {}
+    for detail in payload.get("thread_details") or []:
+        if not isinstance(detail, dict):
+            continue
+        thread = detail.get("thread")
+        if not isinstance(thread, dict):
+            continue
+        cached_id = thread_id(thread)
+        if cached_id is not None:
+            cached[str(cached_id)] = detail
+    return cached
+
+
+def can_reuse_thread_detail(
+    summary: dict[str, Any],
+    cached_detail: dict[str, Any] | None,
+    strict_updated_at: bool = False,
+) -> bool:
+    if not cached_detail:
+        return False
+    cached_thread = cached_detail.get("thread")
+    if not isinstance(cached_thread, dict):
+        return False
+    return thread_cache_signature(summary, strict_updated_at) == thread_cache_signature(
+        cached_thread,
+        strict_updated_at,
+    )
+
+
 def fetch_course_archive(
     token: str,
     course: Any,
     name: str | None,
     limit: int | None,
     delay_seconds: float,
+    output_dir: Path,
+    use_cache: bool,
+    strict_updated_at: bool,
 ) -> dict[str, Any]:
     summaries = fetch_threads(token, course, limit)
     threads = iter_thread_items(summaries)
+    cached = cached_thread_details(output_dir, course) if use_cache else {}
+    cache_source = str(latest_archive_path(output_dir, course)) if use_cache and cached else None
+    cache_hits = 0
+    cache_misses = 0
     archive: dict[str, Any] = {
         "course_id": course,
         "course_name": name or KNOWN_COURSE_NAMES.get(str(course)) or str(course),
         "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "cache": {
+            "enabled": use_cache,
+            "hits": 0,
+            "misses": 0,
+            "source": cache_source,
+            "signature_fields": list(cache_signature_fields(strict_updated_at)),
+            "strict_updated_at": strict_updated_at,
+        },
         "summary": summaries,
         "thread_details": [],
     }
 
     for index, thread in enumerate(threads, start=1):
-        thread_id = thread.get("id") or thread.get("thread_id")
-        if thread_id is None:
+        current_thread_id = thread_id(thread)
+        if current_thread_id is None:
             continue
-        print(f"Fetching thread {index}/{len(threads)}: {thread_id}", file=sys.stderr)
-        archive["thread_details"].append(fetch_thread_detail(token, thread_id))
+        cached_detail = cached.get(str(current_thread_id))
+        if can_reuse_thread_detail(thread, cached_detail, strict_updated_at):
+            cache_hits += 1
+            print(f"Using cached thread {index}/{len(threads)}: {current_thread_id}", file=sys.stderr)
+            archive["thread_details"].append(cached_detail)
+            continue
+
+        cache_misses += 1
+        print(f"Fetching thread {index}/{len(threads)}: {current_thread_id}", file=sys.stderr)
+        archive["thread_details"].append(fetch_thread_detail(token, current_thread_id))
         if delay_seconds and index < len(threads):
             time.sleep(delay_seconds)
 
+    archive["cache"]["hits"] = cache_hits
+    archive["cache"]["misses"] = cache_misses
     return archive
 
 
@@ -516,6 +617,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_FILE, help=argparse.SUPPRESS)
     parser.add_argument("--render-markdown", action="store_true", help="Also render a searchable Markdown file.")
     parser.add_argument("--fetch-all", action="store_true", help="Fetch every thread detail for the selected course.")
+    parser.add_argument(
+        "--use-cache",
+        action="store_true",
+        help="Reuse unchanged thread details from the latest local archive when fetching all threads.",
+    )
+    parser.add_argument(
+        "--force-refresh",
+        action="store_true",
+        help="Fetch every thread detail even if --use-cache is also provided.",
+    )
+    parser.add_argument(
+        "--cache-strict-updated-at",
+        action="store_true",
+        help=(
+            "Treat thread updated_at changes as cache misses. By default updated_at "
+            "is ignored because Ed changes it for non-content activity."
+        ),
+    )
     parser.add_argument("--delay", type=float, default=0.1, help="Seconds to pause between thread detail requests.")
     parser.add_argument("--search", help="Search the local rendered Markdown archive; does not call Ed.")
     parser.add_argument("--render-from-latest", action="store_true", help="Regenerate Markdown from the latest local archive.")
@@ -559,7 +678,16 @@ def main() -> int:
         )
         selected_name = find_course_name(courses, selected)
         if args.fetch_all:
-            payload = fetch_course_archive(token, selected, selected_name, args.limit or 1000, args.delay)
+            payload = fetch_course_archive(
+                token,
+                selected,
+                selected_name,
+                args.limit or 1000,
+                args.delay,
+                args.output_dir,
+                args.use_cache and not args.force_refresh,
+                args.cache_strict_updated_at,
+            )
             json_path = write_json(args.output_dir, selected, payload, "archive")
             latest_path = write_latest_json(args.output_dir, selected, payload, "archive")
             print(f"Wrote archive JSON: {json_path}")
