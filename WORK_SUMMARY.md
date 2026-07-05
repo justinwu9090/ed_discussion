@@ -111,5 +111,3 @@ Current normal Git history at the time of this summary:
 4748323 Organize Ed thread markdown by course and category
 c9f06e6 first commit
 ```
-
-For future edits, commit each coherent tracked-file change after validation.
